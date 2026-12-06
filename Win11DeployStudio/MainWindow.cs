@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
@@ -19,6 +20,7 @@ using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using Win11DeployStudio.Models;
 using Win11DeployStudio.Services;
@@ -130,6 +132,11 @@ namespace Win11DeployStudio
         private Button _btnExpandLog;
         private TextBox _txtLog;
         private CheckBox _chkAutoScroll;
+        private readonly ConcurrentQueue<string> _logQueue = new ConcurrentQueue<string>();
+        private int _logFlushScheduled = 0;
+        private ProgressState _pendingProgress;
+        private int _progressScheduled = 0;
+        private double _lastAnimatedPct = -1;
 
         public MainWindow() : this(false, false) { }
         public MainWindow(bool autoBuildOnLoad) : this(autoBuildOnLoad, false) { }
@@ -1118,7 +1125,12 @@ namespace Win11DeployStudio
             btnClearLog.Height = 30;
             btnClearLog.Padding = new Thickness(11, 2, 11, 2);
             btnClearLog.Margin = new Thickness(6, 0, 0, 0);
-            btnClearLog.Click += delegate { _txtLog.Clear(); };
+            btnClearLog.Click += delegate
+            {
+                string ignored;
+                while (_logQueue.TryDequeue(out ignored)) { }
+                _txtLog.Clear();
+            };
 
             var btnCopyLog = MakeButton("Copy", false);
             btnCopyLog.Height = 30;
@@ -1869,16 +1881,25 @@ namespace Win11DeployStudio
 
             await RunTaskWithOutcomeAsync("Flash Bootable USB", async delegate(CancellationToken ct)
             {
-                _lastFlashedDrive = await _usbService.FlashUsbAsync(cfg, disk, _logger, UpdateProgressUi, ct);
-                Dispatcher.Invoke(new Action(async delegate { await RefreshUsbDisksAsync(); }));
+                _lastFlashedDrive = await _usbService.FlashUsbAsync(cfg, disk, _logger, UpdateProgressUi, ct).ConfigureAwait(false);
+                var refreshOp = Dispatcher.BeginInvoke(new Action(delegate { FireAndForget(RefreshUsbDisksAsync()); }));
+                if (refreshOp == null) { }
                 return new TaskOutcome
                 {
                     Summary = string.Format("Bootable Windows 11 USB is ready on {0}\nDisk {1}: {2}\nMode: {3}\nISO: {4}",
                         _lastFlashedDrive, disk.DiskNumber, disk.FriendlyName, modeText, Path.GetFileName(iso)),
                     ActionLabel = "Safe Eject USB",
-                    ActionCallback = delegate { var _ = EjectUsbClickAsync(); }
+                    ActionCallback = delegate { FireAndForget(EjectUsbClickAsync()); }
                 };
             });
+        }
+
+        private static void FireAndForget(Task task)
+        {
+            if (task != null)
+            {
+                task.ContinueWith(delegate(Task t) { var err = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+            }
         }
 
         private async Task EjectUsbClickAsync()
@@ -1908,12 +1929,16 @@ namespace Win11DeployStudio
             SetBusy(true);
             _cts = new CancellationTokenSource();
             _lblStepStatus.Text = taskLabel + "...";
+            _lastAnimatedPct = -1;
             AnimateProgress(0);
             var taskSw = Stopwatch.StartNew();
 
             try
             {
-                TaskOutcome outcome = await work(_cts.Token);
+                TaskOutcome outcome = await Task.Run(async delegate
+                {
+                    return await work(_cts.Token).ConfigureAwait(false);
+                }, _cts.Token);
                 taskSw.Stop();
                 if (!_exitOnComplete && (outcome == null || !outcome.SuppressSuccessPopup))
                 {
@@ -2087,28 +2112,65 @@ namespace Win11DeployStudio
 
         private void AnimateProgress(double targetPct)
         {
-            var anim = new DoubleAnimation(targetPct, TimeSpan.FromMilliseconds(320));
+            if (Math.Abs(targetPct - _lastAnimatedPct) < 0.5) { return; }
+            _lastAnimatedPct = targetPct;
+            var anim = new DoubleAnimation(targetPct, TimeSpan.FromMilliseconds(200));
             anim.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
             _progressBar.BeginAnimation(ProgressBar.ValueProperty, anim);
         }
 
         private void UpdateProgressUi(ProgressState st)
         {
-            Dispatcher.BeginInvoke(new Action(delegate
+            if (st == null) { return; }
+            Interlocked.Exchange(ref _pendingProgress, st);
+            if (Interlocked.CompareExchange(ref _progressScheduled, 1, 0) == 0)
             {
-                AnimateProgress(st.PercentComplete);
-                _lblStepStatus.Text = string.Format("Step {0}/{1} | Remaining: {2} | Elapsed: {3} — {4}",
-                    st.CurrentStep, st.TotalSteps, st.RemainingSteps, st.Elapsed.ToString(@"hh\:mm\:ss"), st.Title);
-            }));
+                Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
+                {
+                    Interlocked.Exchange(ref _progressScheduled, 0);
+                    ProgressState latest = Interlocked.Exchange(ref _pendingProgress, null);
+                    if (latest != null)
+                    {
+                        AnimateProgress(latest.PercentComplete);
+                        _lblStepStatus.Text = string.Format("Step {0}/{1} | Remaining: {2} | Elapsed: {3} — {4}",
+                            latest.CurrentStep, latest.TotalSteps, latest.RemainingSteps, latest.Elapsed.ToString(@"hh\:mm\:ss"), latest.Title);
+                    }
+                }));
+            }
         }
 
         private void AppendLogUi(string line)
         {
-            Dispatcher.BeginInvoke(new Action(delegate
+            _logQueue.Enqueue(line ?? "");
+            ScheduleLogFlush();
+        }
+
+        private void ScheduleLogFlush()
+        {
+            if (Interlocked.CompareExchange(ref _logFlushScheduled, 1, 0) == 0)
             {
-                _txtLog.AppendText(line + Environment.NewLine);
-                if (_chkAutoScroll.IsChecked == true) { _txtLog.ScrollToEnd(); }
-            }));
+                Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
+                {
+                    Interlocked.Exchange(ref _logFlushScheduled, 0);
+                    var sb = new System.Text.StringBuilder();
+                    string item;
+                    int count = 0;
+                    while (count < 200 && _logQueue.TryDequeue(out item))
+                    {
+                        sb.AppendLine(item);
+                        count++;
+                    }
+                    if (sb.Length > 0)
+                    {
+                        _txtLog.AppendText(sb.ToString());
+                        if (_chkAutoScroll.IsChecked == true) { _txtLog.ScrollToEnd(); }
+                    }
+                    if (!_logQueue.IsEmpty)
+                    {
+                        ScheduleLogFlush();
+                    }
+                }));
+            }
         }
 
         // -------------------------------------------------------------------
