@@ -1,0 +1,28 @@
+# Windows Images, Archives, Drivers & Installers
+*.iso
+*.wim
+*.esd
+*.swm
+*.zip
+*.7z
+*.cab
+*.msu
+*.msi
+*.exe
+app/
+Work/
+
+# Local User Config & Logs
+*.settings.json
+Win11DeployStudio.settings.json
+*.log
+
+# Build / IDE Artifacts
+bin/
+obj/
+.vs/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini
+.DS_Store
