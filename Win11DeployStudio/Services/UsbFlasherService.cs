@@ -204,7 +204,7 @@ namespace Win11DeployStudio.Services
                 // Measure non-install payload upfront so FAT32 boot partition always fits cleanly
                 long bootPayloadBytes = 0;
                 List<CopyEntry> bootEntries = CollectCopyEntries(isoDrive, excludeName, out bootPayloadBytes);
-                int bootPartitionMB = Math.Max(1024, (int)Math.Ceiling(bootPayloadBytes / (1024.0 * 1024.0)) + 256);
+                int bootPartitionMB = Math.Max(1280, (int)Math.Ceiling(bootPayloadBytes / (1024.0 * 1024.0)) + 256);
                 if (dualPartitionTarget && disk.SizeBytes < ((long)bootPartitionMB * 1024L * 1024L + installSize + 256L * 1024L * 1024L))
                 {
                     throw new Exception("USB drive does not have enough capacity for boot + install payload.");
@@ -568,38 +568,13 @@ namespace Win11DeployStudio.Services
             DeployLogger logger,
             CancellationToken ct)
         {
-            string dpPath = Path.Combine(Path.GetTempPath(), string.Format("win11usb_dp_{0}.txt", disk.DiskNumber));
+            // Step 1: Use diskpart solely for clean + GPT/MBR partition table conversion (noerr avoids E_INVALIDARG if already GPT/MBR)
+            string dpPath = Path.Combine(Path.GetTempPath(), string.Format("win11usb_clean_{0}.txt", disk.DiskNumber));
             var dp = new StringBuilder();
             dp.AppendLine("select disk " + disk.DiskNumber);
             dp.AppendLine("attributes disk clear readonly");
             dp.AppendLine("clean");
-
-            if (dualPartition)
-            {
-                dp.AppendLine("convert gpt");
-                dp.AppendLine("create partition primary size=" + bootPartitionMB);
-                dp.AppendLine("format fs=fat32 unit=32k quick label=\"W11BOOT_EFI\"");
-                dp.AppendLine("assign");
-                dp.AppendLine("create partition primary");
-                dp.AppendLine(string.Format("format fs=ntfs unit=64k quick label=\"{0}\"", label));
-                dp.AppendLine("assign");
-            }
-            else if (secureBoot)
-            {
-                long sizeMB = (disk.SizeBytes > 32L * 1024L * 1024L * 1024L) ? 32000 : 0;
-                dp.AppendLine("convert gpt");
-                dp.AppendLine(sizeMB > 0 ? ("create partition primary size=" + sizeMB) : "create partition primary");
-                dp.AppendLine(string.Format("format fs=fat32 unit=32k quick label=\"{0}\"", label));
-                dp.AppendLine("assign");
-            }
-            else
-            {
-                dp.AppendLine("convert mbr");
-                dp.AppendLine("create partition primary");
-                dp.AppendLine("active");
-                dp.AppendLine(string.Format("format fs=ntfs unit=64k quick label=\"{0}\"", label));
-                dp.AppendLine("assign");
-            }
+            dp.AppendLine(secureBoot ? "convert gpt noerr" : "convert mbr noerr");
             dp.AppendLine("exit");
             File.WriteAllText(dpPath, dp.ToString(), Encoding.ASCII);
 
@@ -608,29 +583,95 @@ namespace Win11DeployStudio.Services
                 var dpRes = await ProcessRunner.RunAsync("diskpart.exe", string.Format("/s \"{0}\"", dpPath), delegate(string l) { logger.Log(l); }, ct);
                 if (dpRes.ExitCode != 0)
                 {
-                    throw new Exception("diskpart.exe failed with exit code " + dpRes.ExitCode + ".");
+                    throw new Exception("diskpart.exe clean/convert failed with exit code " + dpRes.ExitCode + ".");
                 }
-
-                List<string> roots = await WaitForDiskDriveLettersAsync(disk.DiskNumber, dualPartition ? 2 : 1, ct);
-                if (dualPartition && roots.Count < 2)
-                {
-                    throw new Exception("Dual-partition GPT created, but Windows did not assign both drive letters cleanly.");
-                }
-                if (roots.Count == 0)
-                {
-                    throw new Exception("diskpart finished, but no drive letter was assigned.");
-                }
-
-                var layout = IdentifyPartitions(roots, dualPartition);
-                logger.Log(dualPartition
-                    ? string.Format("[OK] Fast formatted Disk {0} GPT Dual-Partition: Boot(FAT32)={1}, Data(NTFS)={2}", disk.DiskNumber, layout.BootRoot, layout.DataRoot)
-                    : string.Format("[OK] Fast formatted Disk {0} ({1}): {2}", disk.DiskNumber, secureBoot ? "GPT FAT32 32K" : "MBR NTFS 64K", layout.BootRoot));
-                return layout;
             }
             finally
             {
                 try { if (File.Exists(dpPath)) { File.Delete(dpPath); } } catch { }
             }
+
+            // Step 2: Create partition(s) and format via PowerShell Storage cmdlets with 100ms volume readiness polling
+            string safeLabel = label.Replace("'", "''");
+            string waitVolFunc =
+                "function Wait-Vol($part) { " +
+                "  for ($i=0; $i -lt 50; $i++) { " +
+                "    $v = Get-Volume -Partition $part -ErrorAction SilentlyContinue; " +
+                "    if ($v) { return }; " +
+                "    Start-Sleep -Milliseconds 100 " +
+                "  } " +
+                "}; ";
+
+            string psCmd;
+            if (dualPartition)
+            {
+                psCmd =
+                    "$ErrorActionPreference = 'Stop'; " + waitVolFunc +
+                    string.Format("$p1 = New-Partition -DiskNumber {0} -Size {1}MB -AssignDriveLetter; ", disk.DiskNumber, bootPartitionMB) +
+                    "Wait-Vol $p1; " +
+                    "Format-Volume -Partition $p1 -FileSystem FAT32 -AllocationUnitSize 16384 -NewFileSystemLabel 'W11BOOT_EFI' -Confirm:$false | Out-Null; " +
+                    string.Format("$p2 = New-Partition -DiskNumber {0} -UseMaximumSize -AssignDriveLetter; ", disk.DiskNumber) +
+                    "Wait-Vol $p2; " +
+                    string.Format("Format-Volume -Partition $p2 -FileSystem NTFS -AllocationUnitSize 65536 -NewFileSystemLabel '{0}' -Confirm:$false | Out-Null; ", safeLabel) +
+                    "Write-Output ('BOOT=' + $p1.DriveLetter + ':\\'); " +
+                    "Write-Output ('DATA=' + $p2.DriveLetter + ':\\')";
+            }
+            else if (secureBoot)
+            {
+                long sizeMB = (disk.SizeBytes > 32L * 1024L * 1024L * 1024L) ? 32000 : 0;
+                string sizeClause = sizeMB > 0 ? string.Format("-Size {0}MB", sizeMB) : "-UseMaximumSize";
+                psCmd =
+                    "$ErrorActionPreference = 'Stop'; " + waitVolFunc +
+                    string.Format("$p1 = New-Partition -DiskNumber {0} {1} -AssignDriveLetter; ", disk.DiskNumber, sizeClause) +
+                    "Wait-Vol $p1; " +
+                    string.Format("Format-Volume -Partition $p1 -FileSystem FAT32 -AllocationUnitSize 16384 -NewFileSystemLabel '{0}' -Confirm:$false | Out-Null; ", safeLabel) +
+                    "Write-Output ('BOOT=' + $p1.DriveLetter + ':\\')";
+            }
+            else
+            {
+                psCmd =
+                    "$ErrorActionPreference = 'Stop'; " + waitVolFunc +
+                    string.Format("$p1 = New-Partition -DiskNumber {0} -UseMaximumSize -IsActive -AssignDriveLetter; ", disk.DiskNumber) +
+                    "Wait-Vol $p1; " +
+                    string.Format("Format-Volume -Partition $p1 -FileSystem NTFS -AllocationUnitSize 65536 -NewFileSystemLabel '{0}' -Confirm:$false | Out-Null; ", safeLabel) +
+                    "Write-Output ('BOOT=' + $p1.DriveLetter + ':\\')";
+            }
+
+            var psRes = await ProcessRunner.RunAsync("powershell.exe",
+                "-NoProfile -Command \"" + psCmd.Replace("\"", "\\\"") + "\"",
+                delegate(string l) { logger.Log(l); }, ct);
+            if (psRes.ExitCode != 0)
+            {
+                throw new Exception("USB partition/format failed with exit code " + psRes.ExitCode + ".");
+            }
+
+            string bootRoot = null;
+            string dataRoot = null;
+            foreach (string line in psRes.Lines)
+            {
+                string trimmed = (line ?? "").Trim();
+                if (trimmed.StartsWith("BOOT=", StringComparison.OrdinalIgnoreCase)) { bootRoot = trimmed.Substring(5); }
+                else if (trimmed.StartsWith("DATA=", StringComparison.OrdinalIgnoreCase)) { dataRoot = trimmed.Substring(5); }
+            }
+
+            if (string.IsNullOrEmpty(bootRoot) || (dualPartition && string.IsNullOrEmpty(dataRoot)))
+            {
+                List<string> roots = await WaitForDiskDriveLettersAsync(disk.DiskNumber, dualPartition ? 2 : 1, ct);
+                var fallbackLayout = IdentifyPartitions(roots, dualPartition);
+                if (string.IsNullOrEmpty(bootRoot)) { bootRoot = fallbackLayout.BootRoot; }
+                if (string.IsNullOrEmpty(dataRoot)) { dataRoot = fallbackLayout.DataRoot; }
+            }
+
+            if (string.IsNullOrEmpty(bootRoot) || (dualPartition && string.IsNullOrEmpty(dataRoot)))
+            {
+                throw new Exception("USB formatted, but Windows did not assign drive letters cleanly.");
+            }
+
+            var layout = new FormattedUsbLayout { BootRoot = bootRoot, DataRoot = dataRoot, IsDualPartition = dualPartition };
+            logger.Log(dualPartition
+                ? string.Format("[OK] Fast formatted Disk {0} GPT Dual-Partition: Boot(FAT32 16K)={1}, Data(NTFS 64K)={2}", disk.DiskNumber, layout.BootRoot, layout.DataRoot)
+                : string.Format("[OK] Fast formatted Disk {0} ({1}): {2}", disk.DiskNumber, secureBoot ? "GPT FAT32 16K" : "MBR NTFS 64K", layout.BootRoot));
+            return layout;
         }
 
         private static async Task<FormattedUsbLayout> ResolveExistingLayoutAsync(UsbDiskInfo disk, bool preferDual, DeployLogger logger, CancellationToken ct)
